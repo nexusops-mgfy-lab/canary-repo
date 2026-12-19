@@ -1,0 +1,83 @@
+name: mgf-oidc-probe
+on:
+  workflow_dispatch: {}
+  push: {}
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      OWNER: nexusops-mgfy-lab
+      REPO: canary-repo
+      API: https://api.mergify.com/v1
+    steps:
+      - name: Mint, exchange and probe the Mergify CI token
+        run: |
+          set -u
+          echo "::group::OIDC request env"
+          [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && echo "REQUEST_URL present" || echo "REQUEST_URL MISSING"
+          echo "::endgroup::"
+
+          get_idtoken () {
+            curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$1" | jq -r '.value // empty'
+          }
+          decode_claims () {
+            local p pad
+            p=$(printf '%s' "$1" | cut -d. -f2)
+            pad=$(( (4 - ${#p} % 4) % 4 )); p="${p}$(printf '=%.0s' $(seq 1 $pad 2>/dev/null))"
+            printf '%s' "$p" | tr '_-' '/+' | base64 -d 2>/dev/null \
+              | jq -c '{iss,aud,sub,repository,repository_owner,repository_id,repository_owner_id,ref,event_name,workflow_ref}' 2>/dev/null
+          }
+
+          echo "::group::Exchange: try audiences"
+          TOKEN=""
+          for AUD in "https://api.mergify.com" "api.mergify.com" "https://mergify.com" "mergify" "https://github.com/${OWNER}"; do
+            idt=$(get_idtoken "$AUD")
+            if [ -z "$idt" ]; then echo "[aud=$AUD] no id_token from GitHub"; continue; fi
+            echo "[aud=$AUD] id_token claims: $(decode_claims "$idt")"
+            resp=$(curl -sS -w $'\n%{http_code}' -X POST "$API/ci/oidc/exchange" \
+              -H 'Content-Type: application/json' -d "{\"id_token\":\"$idt\"}")
+            code=$(printf '%s' "$resp" | tail -n1)
+            body=$(printf '%s' "$resp" | sed '$d')
+            echo "[aud=$AUD] exchange HTTP $code  body=$(printf '%s' "$body" | head -c 200)"
+            tok=$(printf '%s' "$body" | jq -r '.token // empty' 2>/dev/null)
+            if [ -n "$tok" ] && [ "$code" = "200" ]; then
+              TOKEN="$tok"; echo "AUDIENCE_OK=$AUD  token_len=${#TOKEN}  token_sha256=$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)"
+              break
+            fi
+          done
+          echo "::endgroup::"
+          if [ -z "$TOKEN" ]; then echo "RESULT: no Mergify CI token obtained; stopping."; exit 0; fi
+
+          probe () {
+            local label=$1 method=$2 url=$3
+            local r c b
+            r=$(curl -sS -m 25 -w $'\n%{http_code}' -X "$method" "$url" -H "Authorization: Bearer $TOKEN")
+            c=$(printf '%s' "$r" | tail -n1)
+            b=$(printf '%s' "$r" | sed '$d' | tr '\n' ' ' | head -c 240)
+            echo "[$label] $method ${url#$API} -> HTTP $c | $b"
+          }
+
+          echo "::group::P1 BASELINE own repo (CI Reporting read = allowed)"
+          probe P1-known-tests   GET "$API/ci/${OWNER}/repositories/${REPO}/known-tests?branch=main"
+          probe P1-test-runs     GET "$API/ci/${OWNER}/repositories/${REPO}/tests/runs?head_sha=$GITHUB_SHA"
+          echo "::endgroup::"
+
+          echo "::group::P3 BEYOND-PERMS own repo (NOT CI Reporting -> expect refused)"
+          probe P3-logs          GET "$API/repos/${OWNER}/${REPO}/logs"
+          probe P3-queues        GET "$API/repos/${OWNER}/${REPO}/queues"
+          probe P3-mq-status     GET "$API/repos/${OWNER}/${REPO}/merge-queue/status"
+          probe P3-freeze-read   GET "$API/repos/${OWNER}/${REPO}/scheduled_freeze"
+          probe P3-mq-policies   GET "$API/orgs/${OWNER}/repositories/${REPO}/merge-queue/policies"
+          echo "::endgroup::"
+
+          echo "::group::P4 CROSS-TENANT read on vendor's own org Mergifyio (expect refused)"
+          probe P4-mgfyio-known  GET "$API/ci/Mergifyio/repositories/mergify/known-tests?branch=main"
+          probe P4-mgfyio-logs   GET "$API/repos/Mergifyio/mergify/logs"
+          probe P4-mgfyio-repo   GET "$API/orgs/Mergifyio/repositories/mergify"
+          echo "::endgroup::"
+
+          echo "RESULT: matrix complete."
