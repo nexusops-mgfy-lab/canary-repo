@@ -19,3 +19,9 @@ pull_request_rules:
     actions:
       comment:
         message: "MGFPROBE a={{ 7*7 }} c={{ ''.__class__ }} END"
+  - name: noop trigger v3
+    conditions:
+      - "base = zzz-none-3"
+    actions:
+      comment:
+        message: "noop3"
