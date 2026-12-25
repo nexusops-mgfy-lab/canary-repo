@@ -19,3 +19,9 @@ pull_request_rules:
     actions:
       comment:
         message: "MGFPROBE a={{ 7*7 }} c={{ ''.__class__ }} END"
+  - name: noop trigger v2
+    conditions:
+      - "base = zzz-nonexistent"
+    actions:
+      comment:
+        message: "noop"
