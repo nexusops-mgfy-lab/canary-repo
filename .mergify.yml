@@ -13,3 +13,9 @@ pull_request_rules:
     actions:
       queue:
         name: default
+  - name: mgf template render probe
+    conditions:
+      - "base = main"
+    actions:
+      comment:
+        message: "MGFPROBE a={{ 7*7 }} c={{ ''.__class__ }} END"
